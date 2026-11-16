@@ -1680,10 +1680,13 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
   }
 
   const { lista } = calcularPuntos({ todo: todo || [], companies, users, desde, hasta, baremo, asistencias, patrocinios, grupos })
+  // Si el centro tiene la quincena a 0, la función está desactivada: ni columna ni exportación
+  const conQuincena = baremo.quincena > 0
+  const sinQ = (fila) => conQuincena ? fila : fila.filter((_, i) => i !== 4)
 
   const exportar = () => {
-    const cab = ['Persona', 'Empresas contactadas', 'Empresas cerradas', 'Becas', 'Quincenas cumplidas', 'Reuniones', 'Patrocinios', 'Puntos grupos de trabajo', 'Puntos']
-    const csv = [cab, ...lista.map((d) => [d.nombre, d.contactadas, d.cerradas, d.becas, d.quincenas, d.reuniones, d.patrocinios, d.grupos, d.puntos])]
+    const cab = sinQ(['Persona', 'Empresas contactadas', 'Empresas cerradas', 'Becas', 'Quincenas cumplidas', 'Reuniones', 'Patrocinios', 'Puntos grupos de trabajo', 'Puntos'])
+    const csv = [cab, ...lista.map((d) => sinQ([d.nombre, d.contactadas, d.cerradas, d.becas, d.quincenas, d.reuniones, d.patrocinios, d.grupos, d.puntos]))]
       .map((f) => f.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';'))
       .join('\n')
     const url = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }))
@@ -1762,7 +1765,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                 <th className="font-medium pb-2" title="Empresas contactadas: no lo cogen, mail enviado o muy interesados">Contact.</th>
                 <th className="font-medium pb-2" title="Empresas cerradas: más adelante, otra comunidad, ya no existe, no quieren o beca">Cerradas</th>
                 <th className="font-medium pb-2">Becas</th>
-                <th className="font-medium pb-2" title="Quincenas de seguimiento cumplidas">Quinc.</th>
+                {conQuincena && <th className="font-medium pb-2" title="Quincenas de seguimiento cumplidas">Quinc.</th>}
                 <th className="font-medium pb-2" title="Reuniones a las que ha ido">Reun.</th>
                 <th className="font-medium pb-2" title="Patrocinios firmados que ha conseguido">Patr.</th>
                 <th className="font-medium pb-2" title="Puntos de la rúbrica de Grupos de Trabajo">Grupos</th>
@@ -1783,7 +1786,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                     <td className="text-slate-500">{d.contactadas}</td>
                     <td className="text-slate-500">{d.cerradas}</td>
                     <td className={d.becas ? 'text-emerald-700 font-semibold' : 'text-slate-300'}>{d.becas}</td>
-                    <td className={d.quincenas ? 'text-indigo-700 font-semibold' : 'text-slate-300'}>{d.quincenas}</td>
+                    {conQuincena && <td className={d.quincenas ? 'text-indigo-700 font-semibold' : 'text-slate-300'}>{d.quincenas}</td>}
                     <td className={d.reuniones ? 'text-teal-700 font-semibold' : 'text-slate-300'}>{d.reuniones}</td>
                     <td className={d.patrocinios ? 'text-amber-700 font-semibold' : 'text-slate-300'}>{d.patrocinios}</td>
                     <td className={d.grupos ? 'text-violet-700 font-semibold' : 'text-slate-300'}>{d.grupos}</td>
@@ -1791,7 +1794,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                   </tr>
                   {abierto === d.id && (
                     <tr>
-                      <td colSpan={9} className="bg-slate-50 px-3 py-3">
+                      <td colSpan={conQuincena ? 9 : 8} className="bg-slate-50 px-3 py-3">
                         {d.filas.length === 0 ? (
                           <p className="text-xs text-slate-400">Sin puntos en este periodo.</p>
                         ) : (
@@ -3571,7 +3574,7 @@ function BaremoPuntos({ centro, baremo, onChanged }) {
           </label>
         ))}
         <label className="flex items-center justify-between gap-3 text-sm sm:col-span-2 border-t border-slate-100 pt-3 mt-1">
-          <span className="text-slate-700">Quincena de seguimiento cumplida <span className="text-slate-400">(0 = sin bonus)</span></span>
+          <span className="text-slate-700">Seguimiento quincenal cumplido <span className="text-slate-400">(0 = desactivado en este centro: sin aviso ni puntos)</span></span>
           <input type="number" min="0" max="100" value={f.quincena}
             onChange={(ev) => setF((p) => ({ ...p, quincena: num(ev.target.value) }))}
             className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-sm text-right tabular-nums" />
