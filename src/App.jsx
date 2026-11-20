@@ -177,13 +177,37 @@ function quincenasHasta(hastaIso) {
   return out
 }
 
-// hist: filas del historial (empresa_id, usuario_id, accion, estado_nuevo, creado), en cualquier orden.
+// Quién llevaba cada empresa en un momento dado, a partir de los cambios de responsable del historial
+// (accion «responsable», detalle «Ana → Pedro»): es quien sale a la izquierda del primer cambio
+// posterior a ese momento; si no ha habido cambios después, quien la lleva ahora.
+// Si ese nombre ya no corresponde a nadie de «users» (cuenta borrada, otro centro), no es de nadie.
+// Sirve para que una empresa que te pasan no cuente en tus quincenas anteriores (y siga contando
+// para quien la llevaba entonces).
+function duenoEnFecha(hist, users = []) {
+  const idDe = new Map(users.map((u) => [String(u.nombre || '').trim().toLowerCase(), u.id]))
+  const cambios = {}
+  for (const h of hist) {
+    if (h.accion === 'responsable' && typeof h.detalle === 'string' && h.detalle.includes(' → ')) (cambios[h.empresa_id] ||= []).push(h)
+  }
+  for (const k in cambios) cambios[k].sort((a, b) => new Date(a.creado) - new Date(b.creado) || (a.id || 0) - (b.id || 0))
+  return (c, momento) => {
+    const sig = (cambios[c.id] || []).find((h) => new Date(h.creado) >= momento)
+    if (!sig) return c.responsable || null
+    const de = sig.detalle.split(' → ')[0].trim().toLowerCase()
+    return de === 'sin asignar' ? null : (idDe.get(de) || null)
+  }
+}
+
+// hist: filas del historial (empresa_id, usuario_id, accion, estado_nuevo, creado; las de «responsable»
+// con su detalle), en cualquier orden.
 // companies: empresas actuales (id, nombre, responsable).
+// users: personas, para saber quién llevaba cada empresa al empezar cada quincena (ver duenoEnFecha).
 // Devuelve { [usuario_id]: [{ ini, fin, total, hechas, cumple, faltan: [empresa], enCurso }] }
-function evaluarQuincenas(hist, companies, hastaIso) {
+function evaluarQuincenas(hist, companies, hastaIso, users = []) {
   const porEmpresa = {}
   for (const h of hist) (porEmpresa[h.empresa_id] ||= []).push(h)
   for (const k in porEmpresa) porEmpresa[k].sort((a, b) => new Date(a.creado) - new Date(b.creado))
+  const duenoEn = duenoEnFecha(hist, users)
 
   const ahora = new Date()
   const res = {}
@@ -192,7 +216,8 @@ function evaluarQuincenas(hist, companies, hastaIso) {
     const fin = new Date(q.fin + 'T00:00:00')
     const porPersona = {}
     for (const c of companies) {
-      if (!c.responsable) continue
+      const dueno = duenoEn(c, ini)
+      if (!dueno) continue
       const filas = porEmpresa[c.id] || []
       let estado = 'sin_contactar'
       for (const h of filas) {
@@ -202,9 +227,9 @@ function evaluarQuincenas(hist, companies, hastaIso) {
       if (!QUINCENA.activos.includes(estado)) continue
       const tocada = filas.some((h) => {
         const t = new Date(h.creado)
-        return t >= ini && t < fin && h.usuario_id === c.responsable && QUINCENA.cuentan.includes(h.accion)
+        return t >= ini && t < fin && h.usuario_id === dueno && QUINCENA.cuentan.includes(h.accion)
       })
-      const p = (porPersona[c.responsable] ||= { total: 0, hechas: 0, faltan: [] })
+      const p = (porPersona[dueno] ||= { total: 0, hechas: 0, faltan: [] })
       p.total++
       if (tocada) p.hechas++
       else p.faltan.push(c)
@@ -236,6 +261,23 @@ async function traerAsistencias(centro) {
     }
   }
   return out
+}
+
+// Ajustes de puntos a mano de un centro. Si aún no se ha ejecutado migracion_ajustes_puntos.sql,
+// devuelve null (la tabla no existe) y todo funciona como antes, sin ajustes.
+async function traerAjustes(centro) {
+  if (!centro) return []
+  const { data, error } = await supabase.from('ajustes_puntos').select('*').eq('centro', centro).order('fecha', { ascending: false }).order('id', { ascending: false })
+  return error ? null : (data || [])
+}
+
+// Cambios de responsable (para las quincenas del Ranking, que los miembros calculan sin acceso al
+// historial completo). Solo empresa, fecha y nombre de quien la llevaba antes. Si aún no existe la
+// función, devuelve [] y las quincenas se calculan con el responsable actual, como antes.
+async function traerCambiosResponsable() {
+  const { data, error } = await supabase.rpc('crm_cambios_responsable')
+  if (error || !Array.isArray(data)) return []
+  return data.map((r, i) => ({ id: -1 - i, empresa_id: r.empresa_id, creado: r.creado, accion: 'responsable', detalle: `${r.de} → ` }))
 }
 
 // Supabase corta cada consulta en 1000 filas aunque pidas más: esto pagina hasta traerlo todo.
@@ -1523,7 +1565,7 @@ function GraficaEmpresas({ users, companies }) {
 // llegó a ese estado (último cambio de estado del historial). Si no hay registro de cuándo,
 // solo cuenta en periodos que empiezan a inicio de curso o antes.
 // Además, las quincenas cerradas dentro del periodo suman PUNTOS.quincena si se cumplieron.
-function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_DEFECTO, asistencias = [], patrocinios = [], grupos = [] }) {
+function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_DEFECTO, asistencias = [], patrocinios = [], grupos = [], ajustes = [] }) {
   const ini = new Date(desde + 'T00:00:00')
   const fin = new Date(diaMas(hasta, 1) + 'T00:00:00')
   const nombreDeUsuario = (id) => users.find((u) => u.id === id)?.nombre || '—'
@@ -1536,7 +1578,7 @@ function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_
   }
 
   const resumen = {}
-  const de = (id) => (resumen[id] ||= { id, nombre: nombreDeUsuario(id), contactadas: 0, cerradas: 0, becas: 0, quincenas: 0, reuniones: 0, patrocinios: 0, grupos: 0, puntos: 0, filas: [] })
+  const de = (id) => (resumen[id] ||= { id, nombre: nombreDeUsuario(id), contactadas: 0, cerradas: 0, becas: 0, quincenas: 0, reuniones: 0, patrocinios: 0, grupos: 0, ajustes: 0, puntos: 0, filas: [] })
 
   for (const c of companies) {
     const pts = baremo.estados[c.estado] ?? 0
@@ -1556,7 +1598,7 @@ function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_
   }
 
   // Si el centro ha puesto la quincena a 0, no hay bonus de quincena
-  for (const [uid, qs] of Object.entries(baremo.quincena ? evaluarQuincenas(todo, companies, hasta) : {})) {
+  for (const [uid, qs] of Object.entries(baremo.quincena ? evaluarQuincenas(todo, companies, hasta, users) : {})) {
     for (const q of qs) {
       const ultimo = diaMas(q.fin, -1)
       if (q.enCurso || ultimo < desde || ultimo > hasta) continue
@@ -1597,6 +1639,16 @@ function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_
     r.filas.push({ id: `g-${g.id}`, tipo: 'grupo', empresa_nombre: `Grupo de ${grupoTrabajo(g.grupo).label}`, creado: g.valorado + 'T12:00:00', puntos: g.puntos, detalle: `rúbrica, sobre ${RUBRICA_MAX}` })
   }
 
+  // Ajustes a mano de un admin (puntos que faltaban, correcciones): cuentan en su fecha
+  for (const a of ajustes) {
+    if (!a.usuario_id || !a.puntos || !a.fecha || a.fecha < desde || a.fecha > hasta) continue
+    const r = de(a.usuario_id)
+    r.ajustes += a.puntos
+    r.puntos += a.puntos
+    r.filas.push({ id: `a-${a.id}`, tipo: 'ajuste', empresa_nombre: a.motivo, creado: a.fecha + 'T12:00:00', puntos: a.puntos,
+      detalle: a.creado_por_nombre ? `añadido por ${a.creado_por_nombre}` : '' })
+  }
+
   users.forEach((u) => de(u.id))
   for (const r of Object.values(resumen)) r.filas.sort((a, b) => new Date(b.creado || 0) - new Date(a.creado || 0))
   // Solo la gente que se ha pasado en «users» (la del centro): cada centro tiene sus propios puntos
@@ -1621,6 +1673,8 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
   useEffect(() => { traerPatrocinios(centro).then(setPatrocinios) }, [centro, recarga])
   const [grupos, setGrupos] = useState([])
   useEffect(() => { traerGrupos(centro).then(setGrupos) }, [centro, recarga])
+  const [ajustes, setAjustes] = useState(null) // null = falta la migración de ajustes
+  useEffect(() => { traerAjustes(centro).then(setAjustes) }, [centro, recarga])
 
   useEffect(() => {
     setTodo(null); setErr('')
@@ -1679,14 +1733,14 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
     }
   }
 
-  const { lista } = calcularPuntos({ todo: todo || [], companies, users, desde, hasta, baremo, asistencias, patrocinios, grupos })
+  const { lista } = calcularPuntos({ todo: todo || [], companies, users, desde, hasta, baremo, asistencias, patrocinios, grupos, ajustes: ajustes || [] })
   // Si el centro tiene la quincena a 0, la función está desactivada: ni columna ni exportación
   const conQuincena = baremo.quincena > 0
   const sinQ = (fila) => conQuincena ? fila : fila.filter((_, i) => i !== 4)
 
   const exportar = () => {
-    const cab = sinQ(['Persona', 'Empresas contactadas', 'Empresas cerradas', 'Becas', 'Quincenas cumplidas', 'Reuniones', 'Patrocinios', 'Puntos grupos de trabajo', 'Puntos'])
-    const csv = [cab, ...lista.map((d) => sinQ([d.nombre, d.contactadas, d.cerradas, d.becas, d.quincenas, d.reuniones, d.patrocinios, d.grupos, d.puntos]))]
+    const cab = sinQ(['Persona', 'Empresas contactadas', 'Empresas cerradas', 'Becas', 'Quincenas cumplidas', 'Reuniones', 'Patrocinios', 'Puntos grupos de trabajo', 'Ajustes a mano', 'Puntos'])
+    const csv = [cab, ...lista.map((d) => sinQ([d.nombre, d.contactadas, d.cerradas, d.becas, d.quincenas, d.reuniones, d.patrocinios, d.grupos, d.ajustes, d.puntos]))]
       .map((f) => f.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';'))
       .join('\n')
     const url = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }))
@@ -1769,6 +1823,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                 <th className="font-medium pb-2" title="Reuniones a las que ha ido">Reun.</th>
                 <th className="font-medium pb-2" title="Patrocinios firmados que ha conseguido">Patr.</th>
                 <th className="font-medium pb-2" title="Puntos de la rúbrica de Grupos de Trabajo">Grupos</th>
+                <th className="font-medium pb-2" title="Puntos añadidos o quitados a mano por un admin">A mano</th>
                 <th className="font-medium pb-2 pl-3">Puntos</th>
               </tr>
             </thead>
@@ -1790,11 +1845,12 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                     <td className={d.reuniones ? 'text-teal-700 font-semibold' : 'text-slate-300'}>{d.reuniones}</td>
                     <td className={d.patrocinios ? 'text-amber-700 font-semibold' : 'text-slate-300'}>{d.patrocinios}</td>
                     <td className={d.grupos ? 'text-violet-700 font-semibold' : 'text-slate-300'}>{d.grupos}</td>
+                    <td className={d.ajustes ? (d.ajustes < 0 ? 'text-rose-600 font-semibold' : 'text-rose-700 font-semibold') : 'text-slate-300'}>{d.ajustes > 0 ? `+${d.ajustes}` : d.ajustes}</td>
                     <td className="font-bold text-slate-900 pl-3">{d.puntos}</td>
                   </tr>
                   {abierto === d.id && (
                     <tr>
-                      <td colSpan={conQuincena ? 9 : 8} className="bg-slate-50 px-3 py-3">
+                      <td colSpan={conQuincena ? 10 : 9} className="bg-slate-50 px-3 py-3">
                         {d.filas.length === 0 ? (
                           <p className="text-xs text-slate-400">Sin puntos en este periodo.</p>
                         ) : (
@@ -1809,13 +1865,15 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                                     ? <span className="shrink-0 px-1.5 py-0.5 rounded border font-medium bg-amber-50 text-amber-800 border-amber-300">Patrocinio</span>
                                   : h.tipo === 'grupo'
                                     ? <span className="shrink-0 px-1.5 py-0.5 rounded border font-medium bg-violet-50 text-violet-700 border-violet-200">Grupo</span>
+                                  : h.tipo === 'ajuste'
+                                    ? <span className="shrink-0 px-1.5 py-0.5 rounded border font-medium bg-rose-50 text-rose-700 border-rose-200">A mano</span>
                                     : <span className={`shrink-0 px-1.5 py-0.5 rounded border font-medium ${accionDe('quincena').color}`}>Quincena</span>}
                                 <span className="flex-1 min-w-0 text-slate-600 truncate">
                                   <strong className="text-slate-800">{h.empresa_nombre}</strong>{h.detalle ? ` · ${h.detalle}` : ''}
                                 </span>
                                 <span className="shrink-0 text-slate-400">{h.creado ? fecha(h.creado) : 'sin fecha'}</span>
-                                <span className={`shrink-0 w-8 text-right tabular-nums ${h.puntos ? 'text-slate-700 font-semibold' : 'text-slate-300'}`}>
-                                  +{h.puntos}
+                                <span className={`shrink-0 w-8 text-right tabular-nums ${h.puntos ? (h.puntos < 0 ? 'text-rose-600 font-semibold' : 'text-slate-700 font-semibold') : 'text-slate-300'}`}>
+                                  {h.puntos < 0 ? h.puntos : `+${h.puntos}`}
                                 </span>
                               </li>
                             ))}
@@ -1842,7 +1900,102 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
         {' '}Cada patrocinio firmado suma +{baremo.patrocinio} a quien lo consigue, el día de la firma.
         {' '}La rúbrica de Grupos de Trabajo (hasta {RUBRICA_MAX}) cuenta el día en que se valora, en Comité → Grupos de trabajo.
         {' '}Se cambia en «Sistema de puntos», más abajo. Haz clic en una persona para ver el desglose.
+        {' '}Las quincenas se miran con la persona que llevaba cada empresa al empezar la quincena: si una empresa
+        cambia de manos, no cuenta en las quincenas anteriores de quien la recibe.
       </p>
+
+      <AjustesPuntos users={users} centro={centro} ajustes={ajustes} onCambio={() => setRecarga((r) => r + 1)} />
+    </div>
+  )
+}
+
+// ---------- Ajustes de puntos a mano (solo admins, dentro de «Puntos del equipo») ----------
+// Para añadir puntos que faltan (o quitar los que sobran) con un motivo. Cuentan en su fecha, en el
+// panel y en el Ranking, y salen en el desglose de la persona como «A mano».
+function AjustesPuntos({ users, centro, ajustes, onCambio }) {
+  const [f, setF] = useState({ usuario_id: '', puntos: 10, fecha: HOY(), motivo: '' })
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [verTodos, setVerTodos] = useState(false)
+  const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target.value }))
+  const nombre = (id) => users.find((u) => u.id === id)?.nombre || '(ya no está en el CRM)'
+
+  if (ajustes === null) {
+    return (
+      <div className="mt-5 pt-4 border-t border-slate-100">
+        <h4 className="text-sm font-semibold text-slate-800 mb-1">Puntos a mano</h4>
+        <p className="text-xs text-slate-500">Para poder añadir o quitar puntos a mano, ejecuta <code>migracion_ajustes_puntos.sql</code> en el SQL Editor de Supabase.</p>
+      </div>
+    )
+  }
+
+  const pts = Number(f.puntos)
+  const valido = f.usuario_id && Number.isInteger(pts) && pts !== 0 && Math.abs(pts) <= 1000 && f.fecha && f.motivo.trim()
+  const anadir = async () => {
+    if (!valido) return
+    setBusy(true); setMsg('')
+    const { error } = await supabase.from('ajustes_puntos').insert({
+      centro, usuario_id: f.usuario_id, puntos: pts, fecha: f.fecha, motivo: f.motivo.trim().slice(0, 300),
+    })
+    setBusy(false)
+    if (error) { setMsg(`No se ha podido guardar: ${error.message}`); return }
+    setMsg(`${pts > 0 ? '+' : ''}${pts} para ${nombre(f.usuario_id)} ✓`)
+    setF((x) => ({ ...x, motivo: '' }))
+    onCambio()
+  }
+  const borrar = async (a) => {
+    if (!confirm(`¿Quitar el ajuste de ${a.puntos > 0 ? '+' : ''}${a.puntos} a ${nombre(a.usuario_id)} («${a.motivo}»)?`)) return
+    setBusy(true); setMsg('')
+    const { error } = await supabase.from('ajustes_puntos').delete().eq('id', a.id)
+    setBusy(false)
+    if (error) { setMsg(`No se ha podido quitar: ${error.message}`); return }
+    onCambio()
+  }
+  const lista = verTodos ? ajustes : ajustes.slice(0, 8)
+  const campo = 'px-2.5 py-1.5 rounded-lg border border-slate-300 text-sm bg-white'
+
+  return (
+    <div className="mt-5 pt-4 border-t border-slate-100">
+      <h4 className="text-sm font-semibold text-slate-800 mb-1">Puntos a mano</h4>
+      <p className="text-xs text-slate-500 mb-3">
+        Para sumar puntos que faltan o quitar los que sobran. Cuentan el día que pongas, aquí y en el Ranking. Usa un número negativo para quitar.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <select value={f.usuario_id} onChange={set('usuario_id')} className={campo}>
+          <option value="">Persona…</option>
+          <OpcionesPersonas users={users} />
+        </select>
+        <input type="number" step="1" value={f.puntos} onChange={set('puntos')} className={`${campo} w-20 text-right`} title="Puntos (negativo para quitar)" />
+        <input type="date" value={f.fecha} onChange={set('fecha')} className={campo} />
+        <input value={f.motivo} onChange={set('motivo')} maxLength={300} placeholder="Motivo (p. ej. quincena 26/10–08/11 no contada)"
+          onKeyDown={(e) => { if (e.key === 'Enter') anadir() }}
+          className={`${campo} flex-1 min-w-[14rem]`} />
+        <button onClick={anadir} disabled={busy || !valido}
+          className="px-3 py-1.5 rounded-lg bg-[#0e2d4d] text-white text-sm font-medium inline-flex items-center gap-1 disabled:opacity-40">
+          <Plus className="w-3.5 h-3.5" />{pts < 0 ? 'Quitar' : 'Añadir'}
+        </button>
+      </div>
+      {msg && <p className={`text-xs mt-2 ${msg.startsWith('No ') ? 'text-rose-600' : 'text-emerald-700'}`}>{msg}</p>}
+      {ajustes.length > 0 && (
+        <ul className="mt-3 divide-y divide-slate-100 text-xs">
+          {lista.map((a) => (
+            <li key={a.id} className="flex items-center gap-2 py-1.5">
+              <span className={`w-10 text-right font-semibold tabular-nums ${a.puntos < 0 ? 'text-rose-600' : 'text-slate-800'}`}>{a.puntos > 0 ? `+${a.puntos}` : a.puntos}</span>
+              <span className="w-32 truncate text-slate-700">{nombre(a.usuario_id)}</span>
+              <span className="flex-1 min-w-0 truncate text-slate-600">{a.motivo}</span>
+              <span className="shrink-0 text-slate-400">{fechaCorta(a.fecha)}{a.creado_por_nombre ? ` · ${a.creado_por_nombre}` : ''}</span>
+              <button onClick={() => borrar(a)} disabled={busy} title="Quitar este ajuste" className="shrink-0 p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50">
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {ajustes.length > 8 && (
+        <button onClick={() => setVerTodos((v) => !v)} className="mt-1 text-xs text-blue-700 hover:underline">
+          {verTodos ? 'Ver menos' : `Ver los ${ajustes.length} ajustes`}
+        </button>
+      )}
     </div>
   )
 }
@@ -1861,6 +2014,10 @@ function Ranking({ users, me, centroNombre, baremo = PUNTOS_DEFECTO, centro }) {
   useEffect(() => { traerPatrocinios(centro).then(setPatrocinios) }, [centro])
   const [grupos, setGrupos] = useState([])
   useEffect(() => { traerGrupos(centro).then(setGrupos) }, [centro])
+  const [ajustes, setAjustes] = useState([])
+  useEffect(() => { traerAjustes(centro).then((a) => setAjustes(a || [])) }, [centro])
+  const [cambiosResp, setCambiosResp] = useState([])
+  useEffect(() => { traerCambiosResponsable().then(setCambiosResp) }, [hasta])
 
   useEffect(() => {
     setDatos(null); setErr('')
@@ -1878,7 +2035,7 @@ function Ranking({ users, me, centroNombre, baremo = PUNTOS_DEFECTO, centro }) {
   }, [hasta])
 
   const lista = datos
-    ? calcularPuntos({ todo: datos.hist || [], companies: datos.empresas || [], users, desde, hasta, baremo, asistencias, patrocinios, grupos })
+    ? calcularPuntos({ todo: [...(datos.hist || []), ...cambiosResp], companies: datos.empresas || [], users, desde, hasta, baremo, asistencias, patrocinios, grupos, ajustes })
       .lista.filter((d) => users.some((u) => u.id === d.id))
     : []
   // Misma puntuación = mismo puesto
@@ -3858,13 +4015,13 @@ function MiQuincena({ me, companies, onAbrir, puntos = PUNTOS.quincena }) {
     for (let i = 0; i < ids.length; i += 100) trozos.push(ids.slice(i, i + 100))
     Promise.all(trozos.map((t) => traerTodo(() => supabase
       .from('historial')
-      .select('id, empresa_id, usuario_id, accion, estado_nuevo, creado')
+      .select('id, empresa_id, usuario_id, accion, detalle, estado_nuevo, creado')
       .in('empresa_id', t)
       .order('creado', { ascending: true })
       .order('id', { ascending: true }))))
       .then((partes) => {
         if (!vivo) return
-        const qs = evaluarQuincenas(partes.flat(), mias, hoy)[me.id] || []
+        const qs = evaluarQuincenas(partes.flat(), mias, hoy, [me])[me.id] || []
         setQ(qs.find((x) => x.enCurso) || null)
       })
       .catch(() => vivo && setQ(null))
