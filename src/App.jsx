@@ -12,6 +12,8 @@ import {
 const ESTADOS = [
   { id: 'sin_contactar', label: 'Sin contactar', color: 'bg-slate-100 text-slate-600 border-slate-200', dot: 'bg-slate-400' },
   { id: 'no_contesta', label: 'No lo cogen', color: 'bg-cyan-50 text-cyan-700 border-cyan-200', dot: 'bg-cyan-500' },
+  // Ningún teléfono de la empresa funciona (no existe / no da línea): sigue en seguimiento para probar por mail
+  { id: 'sin_telefono', label: 'Sin teléfono activo', color: 'bg-sky-50 text-sky-800 border-sky-300', dot: 'bg-sky-700' },
   { id: 'mail_enviado', label: 'Mail enviado', color: 'bg-yellow-50 text-yellow-700 border-yellow-200', dot: 'bg-yellow-400' },
   { id: 'mas_adelante', label: 'Para más adelante', color: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200', dot: 'bg-fuchsia-500' },
   { id: 'segundo_plazo', oculto: true, label: 'Segundo plazo', color: 'bg-amber-100 text-amber-900 border-amber-300', dot: 'bg-amber-700' },
@@ -24,7 +26,7 @@ const ESTADOS = [
 // Apartados de la lista de empresas: cada estado pertenece a uno
 const GRUPOS = [
   { id: 'disponibles', label: 'Empresas disponibles', estados: ['sin_contactar'] },
-  { id: 'activo', label: 'Seguimiento activo', estados: ['no_contesta', 'mail_enviado', 'segundo_plazo', 'interesados'] },
+  { id: 'activo', label: 'Seguimiento activo', estados: ['no_contesta', 'sin_telefono', 'mail_enviado', 'segundo_plazo', 'interesados'] },
   // «Para más adelante» cuenta como cerrada: no se sigue llamando durante este curso
   { id: 'cerradas', label: 'Cerradas', estados: ['beca', 'rechazada', 'no_existe', 'otra_provincia', 'mas_adelante'] },
   { id: 'historicas', label: 'Históricas', estados: null, historicas: true, soloAdmin: true },
@@ -50,7 +52,7 @@ const estadoDe = (id) => ESTADOS.find((e) => e.id === id) || ESTADOS[0]
 
 // Cuántas empresas sin contactar se asignan de golpe y a partir de cuántas se avisa
 const LOTE = 5
-// Atajo «Volver a llamar»: a cuántos días se programa el siguiente intento
+// Atajo «Volver a llamar»: a cuántos días laborables (sin findes ni festivos) se programa el siguiente intento
 const DIAS_VOLVER_A_LLAMAR = 3
 // Pestaña de empresas sin centro (bote común, compartido por todos los centros)
 const BOTE = '__bote'
@@ -88,7 +90,7 @@ const accionDe = (id) => ACCIONES[id] || { label: id, color: 'bg-slate-100 text-
 // cambiado, usa este por defecto.
 const PUNTOS_ESTADO = {
   sin_contactar: 0,
-  no_contesta: 1, mail_enviado: 1, interesados: 1, segundo_plazo: 1,   // ya contactada
+  no_contesta: 1, sin_telefono: 1, mail_enviado: 1, interesados: 1, segundo_plazo: 1,   // ya contactada
   mas_adelante: 3, otra_provincia: 3, no_existe: 3, rechazada: 3, beca: 3, // cerrada (3 en total)
 }
 // Una empresa puede dar más de una beca: cuenta el nº de prácticas registradas desde el año en que
@@ -112,7 +114,7 @@ const PUNTOS = {
 }
 const PUNTOS_DEFECTO = { estados: PUNTOS_ESTADO, quincena: PUNTOS.quincena, reunion: PUNTOS.reunion, patrocinio: PUNTOS.patrocinio }
 // Estados que cuentan como «contactada» en los resúmenes; el resto con puntos cuentan como «cerrada»
-const CONTACTADAS = ['no_contesta', 'mail_enviado', 'interesados', 'segundo_plazo']
+const CONTACTADAS = ['no_contesta', 'sin_telefono', 'mail_enviado', 'interesados', 'segundo_plazo']
 // Baremo de un centro: el suyo guardado en la tabla centros, completado con el de por defecto
 const baremoDe = (centros = [], id) => {
   const p = centros.find((c) => c.id === id)?.puntos || {}
@@ -146,7 +148,7 @@ const textoBaremo = (b) => {
 const QUINCENA = {
   inicio: '2026-09-28',                                      // lunes en que arranca la primera
   dias: 14,
-  activos: ['no_contesta', 'mail_enviado', 'interesados'],
+  activos: ['no_contesta', 'sin_telefono', 'mail_enviado', 'interesados'],
   cuentan: ['nota', 'estado'],
 }
 // ---------- Aviso «Realizar seguimiento» ----------
@@ -154,7 +156,7 @@ const QUINCENA = {
 // estado se marca con un aviso. No cuentan las que tienen un próximo contacto programado a futuro.
 const SIN_MOVER = {
   dias: 7,
-  estados: ['no_contesta', 'mail_enviado', 'interesados', 'segundo_plazo'],
+  estados: ['no_contesta', 'sin_telefono', 'mail_enviado', 'interesados', 'segundo_plazo'],
 }
 // «hace 12 días» a partir de la fecha del último contacto (nota o cambio de estado)
 const haceCuanto = (iso) => {
@@ -308,8 +310,38 @@ const esTarde = (iso) => {
 }
 const TituloTarde = `Registrado a partir de las ${HORA_TARDE}:00`
 
-const HOY = () => new Date().toISOString().slice(0, 10)
-const sumarDias = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10) }
+// Fechas en hora local (toISOString daba el día anterior entre las 00:00 y las 01:00/02:00 en España)
+const HOY = () => isoDia(new Date())
+const sumarDias = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return isoDia(d) }
+
+// ---------- Días laborables (para programar el próximo contacto) ----------
+// Festivos de la Comunidad de Madrid + locales de Madrid capital (BOCM). Cada año, cuando salga el
+// calendario laboral (sobre octubre), añade aquí el siguiente. Los años que no estén en la lista usan
+// los festivos de siempre (FESTIVOS_FIJOS + Jueves y Viernes Santo), sin los traslados de ese año.
+const FESTIVOS = {
+  2026: ['01-01', '01-06', '04-02', '04-03', '05-01', '05-02', '05-15', '08-15', '10-12', '11-02', '11-09', '12-07', '12-08', '12-25'],
+  2027: ['01-01', '01-06', '03-19', '03-25', '03-26', '05-01', '05-15', '08-16', '10-12', '11-01', '11-09', '12-06', '12-08', '12-25'],
+}
+const FESTIVOS_FIJOS = ['01-01', '01-06', '05-01', '05-02', '05-15', '08-15', '10-12', '11-01', '11-09', '12-06', '12-08', '12-25']
+// Domingo de Pascua (algoritmo de Meeus/Butcher), para Jueves y Viernes Santo de años sin lista
+const pascua = (y) => {
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4
+  const f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30
+  const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451)
+  const mes = Math.floor((h + l - 7 * m + 114) / 31), dia = ((h + l - 7 * m + 114) % 31) + 1
+  return `${y}-${String(mes).padStart(2, '0')}-${String(dia).padStart(2, '0')}`
+}
+const festivosDe = (y) => FESTIVOS[y] || [...FESTIVOS_FIJOS, diaMas(pascua(y), -3).slice(5), diaMas(pascua(y), -2).slice(5)]
+const esFestivo = (iso) => festivosDe(Number(iso.slice(0, 4))).includes(iso.slice(5))
+const esFinde = (iso) => [0, 6].includes(new Date(iso + 'T00:00:00').getDay())
+const esLaborable = (iso) => !esFinde(iso) && !esFestivo(iso)
+// Ese mismo día si es laborable; si no, el siguiente que lo sea
+const siguienteLaborable = (iso) => { let d = iso; while (!esLaborable(d)) d = diaMas(d, 1); return d }
+// n días laborables a partir de hoy (sin contar hoy)
+const sumarLaborables = (n) => { let d = HOY(); for (let k = 0; k < n; ) { d = diaMas(d, 1); if (esLaborable(d)) k++ } return d }
+// «sábado», «domingo» o «festivo» (vacío si es laborable)
+const porQueNoLaborable = (iso) => !iso ? '' : esFestivo(iso) ? 'festivo' : esFinde(iso)
+  ? new Date(iso + 'T00:00:00').toLocaleDateString('es-ES', { weekday: 'long' }) : ''
 // 1 de septiembre del curso en marcha (si estamos en enero-agosto, el del año anterior)
 const INICIO_CURSO = () => {
   const h = new Date()
@@ -1108,7 +1140,7 @@ function EmpresaModal({ empresa, users, asignables = users, centros = [], isAdmi
   // si estaba sin contactar / sin respuesta pasa a «Mail enviado» (cuenta como contacto) y se cierra.
   const alEnviarCorreo = (tipo) => {
     if (nueva) return
-    const pasa = ['sin_contactar', 'no_contesta'].includes(f.estado)
+    const pasa = ['sin_contactar', 'no_contesta', 'sin_telefono'].includes(f.estado)
     const cambios = pasa ? { estado: 'mail_enviado' } : {}
     const notaAuto = pasa ? (tipo === 'email' ? 'Mail enviado' : 'Mail enviado con la plantilla de contacto') : ''
     const msg = tipo === 'plantilla'
@@ -1122,11 +1154,11 @@ function EmpresaModal({ empresa, users, asignables = users, centros = [], isAdmi
   // Atajo «Volver a llamar» (no lo cogen / están indecisos): en un clic apunta el intento como
   // seguimiento (nota automática con la fecha), programa el próximo contacto y guarda.
   // «Sin contactar» pasa a «No lo cogen» (cuenta como contacto); cualquier otro estado se respeta.
-  // Si se ha elegido a mano una fecha futura en «Próximo contacto», se usa esa en vez de +3 días.
+  // Si se ha elegido a mano una fecha futura en «Próximo contacto», se usa esa en vez de +3 días laborables.
   const volverALlamar = (motivo) => {
     if (nueva) return
     const elegida = f.proximo_contacto && f.proximo_contacto !== empresa.proximo_contacto && f.proximo_contacto > sumarDias(0)
-    const cuando = elegida ? f.proximo_contacto : sumarDias(DIAS_VOLVER_A_LLAMAR)
+    const cuando = elegida ? f.proximo_contacto : sumarLaborables(DIAS_VOLVER_A_LLAMAR)
     const cambios = { proximo_contacto: cuando, ...(f.estado === 'sin_contactar' ? { estado: 'no_contesta' } : {}) }
     const hoyTxt = fechaCorta(sumarDias(0))
     const notaAuto = `${motivo === 'indecisos' ? 'Indecisos' : 'No lo cogen'} (${hoyTxt}) · volver a llamar el ${fechaCorta(cuando)}`
@@ -1341,7 +1373,7 @@ function EmpresaModal({ empresa, users, asignables = users, centros = [], isAdmi
                 className="px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#0e2d4d]/30"
               />
               {[['+1 sem', 7], ['+2 sem', 14], ['+1 mes', 30]].map(([t, n]) => (
-                <button key={t} onClick={() => set('proximo_contacto', sumarDias(n))}
+                <button key={t} onClick={() => set('proximo_contacto', siguienteLaborable(sumarDias(n)))}
                   className="px-2.5 py-1 rounded-lg border border-slate-300 text-xs text-slate-600 hover:bg-slate-50">{t}</button>
               ))}
               {f.proximo_contacto && (
@@ -1349,12 +1381,20 @@ function EmpresaModal({ empresa, users, asignables = users, centros = [], isAdmi
                   className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs text-slate-400 hover:bg-slate-50">Quitar</button>
               )}
             </div>
+            {porQueNoLaborable(f.proximo_contacto) && (
+              <p className="mt-1.5 text-xs text-amber-800">
+                Ese día es {porQueNoLaborable(f.proximo_contacto)}.{' '}
+                <button onClick={() => set('proximo_contacto', siguienteLaborable(f.proximo_contacto))} className="font-medium underline">
+                  Pasarlo al {fechaCorta(siguienteLaborable(f.proximo_contacto))}
+                </button>
+              </p>
+            )}
           </div>
           {!nueva && (
             <div className="rounded-xl border border-cyan-200 bg-cyan-50/60 px-3 py-2.5">
               <p className="flex items-center gap-1.5 text-xs font-semibold text-cyan-800 mb-2">
                 <Phone className="w-3.5 h-3.5" />Volver a llamar
-                <span className="font-normal text-cyan-700/80">· apunta el intento y te lo recuerda en {DIAS_VOLVER_A_LLAMAR} días</span>
+                <span className="font-normal text-cyan-700/80">· apunta el intento y te lo recuerda en {DIAS_VOLVER_A_LLAMAR} días laborables</span>
               </p>
               <div className="flex flex-wrap gap-2">
                 {[['nocoge', 'No lo cogen'], ['indecisos', 'Están indecisos']].map(([id, label]) => (
@@ -1816,7 +1856,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
             <thead>
               <tr className="text-xs text-slate-400 uppercase tracking-wide text-right">
                 <th className="text-left font-medium pb-2">Persona</th>
-                <th className="font-medium pb-2" title="Empresas contactadas: no lo cogen, mail enviado o muy interesados">Contact.</th>
+                <th className="font-medium pb-2" title="Empresas contactadas: no lo cogen, sin teléfono activo, mail enviado o muy interesados">Contact.</th>
                 <th className="font-medium pb-2" title="Empresas cerradas: más adelante, otra comunidad, ya no existe, no quieren o beca">Cerradas</th>
                 <th className="font-medium pb-2">Becas</th>
                 {conQuincena && <th className="font-medium pb-2" title="Quincenas de seguimiento cumplidas">Quinc.</th>}
