@@ -2138,6 +2138,213 @@ function Ranking({ users, me, centroNombre, baremo = PUNTOS_DEFECTO, centro }) {
   )
 }
 
+// ---------- Ranking del club (puntos totales puestos a mano) ----------
+// Aparte del ranking que calcula el CRM: los admins copian aquí los puntos totales del club (tabla
+// ranking_club, migracion_ranking_club.sql). Cada fila es una persona; puede estar enlazada a su
+// cuenta del CRM (para marcar «tú») o ser solo un nombre. De momento solo se enseña en estos centros:
+const CENTROS_RANKING_CLUB = ['TLMA']
+
+function PestanaRanking(props) {
+  const [vista, setVista] = useState('crm')
+  const conClub = CENTROS_RANKING_CLUB.includes(props.centro)
+  return (
+    <div className="space-y-4">
+      {conClub && (
+        <div className="max-w-2xl mx-auto flex justify-center">
+          <div className="inline-flex gap-1 bg-white border border-slate-200 rounded-full p-1 shadow-sm">
+            {[['crm', 'Ranking del CRM'], ['club', 'Ranking total del club']].map(([id, label]) => (
+              <button key={id} onClick={() => setVista(id)}
+                className={`px-3.5 py-1.5 rounded-full text-sm font-semibold transition-colors ${vista === id ? 'bg-[#0e2d4d] text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {conClub && vista === 'club' ? <RankingClub {...props} /> : <Ranking {...props} />}
+    </div>
+  )
+}
+
+function RankingClub({ users, me, centroNombre, centro }) {
+  const [filas, setFilas] = useState(null)       // lo guardado
+  const [edit, setEdit] = useState(null)         // borrador mientras un admin edita
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [recarga, setRecarga] = useState(0)
+  const puedeEditar = me.rol === 'superadmin' || (me.rol === 'admin' && (me.centro || 'TLMA') === centro)
+
+  useEffect(() => {
+    setFilas(null); setErr('')
+    supabase.from('ranking_club').select('*').eq('centro', centro).then(({ data, error }) => {
+      if (error) {
+        setErr(faltaTabla(error.message) ? 'Falta ejecutar migracion_ranking_club.sql en Supabase.' : error.message)
+        setFilas([]); return
+      }
+      setFilas(data || [])
+    })
+  }, [centro, recarga])
+
+  const ordenar = (l) => [...l].sort((a, b) => (b.puntos || 0) - (a.puntos || 0) || a.nombre.localeCompare(b.nombre, 'es'))
+  const lista = ordenar(filas || [])
+  const puesto = (i) => (i > 0 && lista[i - 1].puntos === lista[i].puntos ? puesto(i - 1) : i + 1)
+  const max = Math.max(1, ...lista.map((d) => d.puntos || 0))
+  const yo = lista.findIndex((d) => d.usuario_id === me.id)
+  const medalla = ['bg-amber-400 text-amber-950', 'bg-slate-300 text-slate-800', 'bg-orange-300 text-orange-950']
+  const ultima = lista.reduce((u, d) => (!u || d.actualizado > u.actualizado ? d : u), null)
+
+  // ---- Edición (solo admins) ----
+  const empezar = () => setEdit(ordenar(filas || []).map((d) => ({ ...d, puntos: String(d.puntos ?? 0) })))
+  const setFila = (k, campo, valor) => setEdit((l) => l.map((d) => (d._k ?? d.id) === k ? { ...d, [campo]: valor } : d))
+  const quitar = (k) => setEdit((l) => l.filter((d) => (d._k ?? d.id) !== k))
+  const nueva = (u) => ({ _k: `n${Math.random().toString(36).slice(2)}`, nombre: u?.nombre || '', usuario_id: u?.id || null, puntos: '0' })
+  const sinFila = users.filter((u) => !(edit || []).some((d) => d.usuario_id === u.id))
+  const anadirPersona = (id) => {
+    if (id === '__otra') setEdit((l) => [...l, nueva()])
+    else if (id) setEdit((l) => [...l, nueva(users.find((u) => u.id === id))])
+  }
+  const errorEdit = !edit ? '' : edit.some((d) => !d.nombre.trim()) ? 'Hay alguna fila sin nombre.'
+    : edit.some((d) => !/^-?\d+$/.test(String(d.puntos).trim())) ? 'Los puntos tienen que ser números enteros.'
+    : new Set(edit.map((d) => d.nombre.trim().toLowerCase())).size !== edit.length ? 'Hay nombres repetidos.' : ''
+
+  const guardar = async () => {
+    if (errorEdit) return
+    setBusy(true); setErr('')
+    try {
+      const ahora = new Date().toISOString()
+      const antes = new Map((filas || []).map((d) => [d.id, d]))
+      const borrar = (filas || []).filter((d) => !edit.some((e) => e.id === d.id)).map((d) => d.id)
+      const cambiadas = edit.filter((d) => d.id && antes.has(d.id)).filter((d) => {
+        const a = antes.get(d.id)
+        return a.nombre !== d.nombre.trim() || a.puntos !== parseInt(d.puntos, 10) || (a.usuario_id || null) !== (d.usuario_id || null)
+      })
+      const nuevas = edit.filter((d) => !d.id)
+      if (borrar.length) {
+        const { error } = await supabase.from('ranking_club').delete().in('id', borrar)
+        if (error) throw error
+      }
+      for (const d of cambiadas) {
+        const { error } = await supabase.from('ranking_club').update({
+          nombre: d.nombre.trim(), usuario_id: d.usuario_id || null, puntos: parseInt(d.puntos, 10), actualizado: ahora, actualizado_por_nombre: me.nombre,
+        }).eq('id', d.id)
+        if (error) throw error
+      }
+      if (nuevas.length) {
+        const { error } = await supabase.from('ranking_club').insert(nuevas.map((d) => ({
+          centro, nombre: d.nombre.trim(), usuario_id: d.usuario_id || null, puntos: parseInt(d.puntos, 10), actualizado: ahora, actualizado_por_nombre: me.nombre,
+        })))
+        if (error) throw error
+      }
+      setEdit(null); setRecarga((x) => x + 1)
+    } catch (e) {
+      setErr(`No se ha podido guardar: ${e.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const campo = 'px-2.5 py-1.5 rounded-lg border border-slate-300 text-sm bg-white'
+  const tarjeta = 'bg-white rounded-2xl border border-slate-200/80 shadow-[0_1px_2px_rgba(13,43,69,0.04),0_4px_16px_rgba(13,43,69,0.06)] overflow-hidden'
+
+  return (
+    <div className="max-w-2xl mx-auto space-y-4">
+      <div className="bg-[#0e2d4d] rounded-2xl p-5 text-white shadow-[0_4px_16px_rgba(13,43,69,0.18)]">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <h2 className="text-lg font-bold flex items-center gap-2"><Trophy className="w-5 h-5 text-amber-300" />Ranking total del club{centroNombre ? ` · ${centroNombre}` : ''}</h2>
+          {puedeEditar && !edit && filas && (
+            <button onClick={empezar} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-sm font-medium">
+              <Pencil className="w-3.5 h-3.5" />Editar puntos
+            </button>
+          )}
+        </div>
+        <p className="mt-2 text-sm text-white/70">
+          Puntos totales del club, actualizados a mano por los admins{ultima ? ` · última actualización el ${fechaCorta(ultima.actualizado.slice(0, 10))}${ultima.actualizado_por_nombre ? ` (${ultima.actualizado_por_nombre})` : ''}` : ''}.
+        </p>
+        {filas && !edit && yo >= 0 && (
+          <p className="mt-2 text-sm text-white/80">
+            Vas <strong className="text-white">{puesto(yo)}º</strong> de {lista.length} con <strong className="text-white">{lista[yo].puntos} punto{lista[yo].puntos !== 1 ? 's' : ''}</strong>
+            {yo > 0 && lista[yo - 1].puntos > lista[yo].puntos && <> · te faltan {lista[yo - 1].puntos - lista[yo].puntos} para subir un puesto</>}
+          </p>
+        )}
+      </div>
+
+      {err && <p className="text-sm text-rose-600">{err}</p>}
+
+      {edit ? (
+        <div className={`${tarjeta} p-4 space-y-3`}>
+          <p className="text-xs text-slate-500">
+            Escribe los puntos totales de cada persona. Enlázala con su cuenta del CRM para que se le marque como «tú»; si no está en el CRM, basta con el nombre.
+          </p>
+          <ul className="space-y-2">
+            {edit.map((d) => {
+              const k = d._k ?? d.id
+              return (
+                <li key={k} className="flex flex-wrap items-center gap-2">
+                  <input value={d.nombre} onChange={(e) => setFila(k, 'nombre', e.target.value)} maxLength={80} placeholder="Nombre"
+                    className={`${campo} flex-1 min-w-[10rem]`} />
+                  <select value={d.usuario_id || ''} onChange={(e) => setFila(k, 'usuario_id', e.target.value || null)} className={`${campo} w-40`} title="Cuenta del CRM">
+                    <option value="">Sin cuenta del CRM</option>
+                    {users.filter((u) => u.id === d.usuario_id || !edit.some((x) => x.usuario_id === u.id)).map((u) => <option key={u.id} value={u.id}>{u.nombre}</option>)}
+                  </select>
+                  <input type="number" step="1" inputMode="numeric" value={d.puntos} onChange={(e) => setFila(k, 'puntos', e.target.value)}
+                    className={`${campo} w-24 text-right`} title="Puntos totales" />
+                  <button onClick={() => quitar(k)} title="Quitar del ranking" className="p-1.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50">
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <select value="" onChange={(e) => anadirPersona(e.target.value)} className={campo}>
+              <option value="">+ Añadir persona…</option>
+              {sinFila.map((u) => <option key={u.id} value={u.id}>{u.nombre}</option>)}
+              <option value="__otra">Otra persona (sin cuenta del CRM)</option>
+            </select>
+            {sinFila.length > 0 && (
+              <button onClick={() => setEdit((l) => [...l, ...sinFila.map((u) => nueva(u))])}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm text-slate-700 hover:bg-slate-50">
+                Añadir a todo el equipo ({sinFila.length})
+              </button>
+            )}
+          </div>
+          {errorEdit && <p className="text-xs text-rose-600">{errorEdit}</p>}
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+            <button onClick={() => setEdit(null)} disabled={busy} className="px-3 py-1.5 rounded-lg text-sm text-slate-600 hover:bg-slate-100">Cancelar</button>
+            <button onClick={guardar} disabled={busy || !!errorEdit}
+              className="px-3.5 py-1.5 rounded-lg bg-[#0e2d4d] text-white text-sm font-medium inline-flex items-center gap-1.5 disabled:opacity-40">
+              <Save className="w-4 h-4" />{busy ? 'Guardando…' : 'Guardar'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className={`${tarjeta} divide-y divide-slate-100`}>
+          {filas === null ? (
+            <p className="p-6 text-sm text-slate-400">Cargando…</p>
+          ) : lista.length === 0 ? (
+            <p className="p-6 text-sm text-slate-400">{puedeEditar ? 'Aún no hay puntos. Pulsa «Editar puntos» para ponerlos.' : 'Los admins todavía no han subido el ranking del club.'}</p>
+          ) : lista.map((d, i) => {
+            const p = puesto(i)
+            const mio = d.usuario_id === me.id
+            return (
+              <div key={d.id} className={`flex items-center gap-3 px-5 py-3 ${mio ? 'bg-blue-50/60' : ''}`}>
+                <span className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${p <= 3 && d.puntos > 0 ? medalla[p - 1] : 'bg-slate-100 text-slate-500'}`}>{p}</span>
+                <div className="flex-1 min-w-0">
+                  <p className={`text-sm truncate ${mio ? 'font-bold text-[#0e2d4d]' : 'font-medium text-slate-800'}`}>{d.nombre}{mio && ' (tú)'}</p>
+                  <div className="h-1.5 bg-slate-100 rounded-full mt-1 overflow-hidden">
+                    <div className="h-full bg-amber-400 rounded-full" style={{ width: `${(Math.max(0, d.puntos) / max) * 100}%` }} />
+                  </div>
+                </div>
+                <span className="w-12 text-right text-sm font-bold text-slate-900 tabular-nums shrink-0">{d.puntos}</span>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ---------- Reuniones: la secretaría crea la reunión y abre la lista; cada persona dice «He ido» ----------
 // Mientras la lista está abierta cualquiera del centro puede apuntarse (y quitarse). La secretaría
 // (o un admin) revisa la lista, quita a quien no estuvo o apunta a quien se olvidó, y la cierra.
@@ -5879,7 +6086,7 @@ export default function App() {
             )}
           </>
         ) : tab === 'ranking' ? (
-          <Ranking users={usersCentro} me={me} centroNombre={centros.length ? centroNombre(miCentro) : ''} baremo={baremo} centro={miCentro} />
+          <PestanaRanking users={usersCentro} me={me} centroNombre={centros.length ? centroNombre(miCentro) : ''} baremo={baremo} centro={miCentro} />
         ) : tab === 'intercambios' ? (
           <Intercambios me={me} users={usersCentro} centro={miCentro} puedeGestionar={isAdmin} />
         ) : tab === 'reuniones' ? (
