@@ -1604,6 +1604,10 @@ function GraficaEmpresas({ users, companies }) {
 // Cada empresa asignada suma PUNTOS_ESTADO de su estado actual, y cuenta en el periodo en el que
 // llegó a ese estado (último cambio de estado del historial). Si no hay registro de cuándo,
 // solo cuenta en periodos que empiezan a inicio de curso o antes.
+// Empresas que han cambiado de responsable: quien la llevaba se queda los puntos del estado que
+// tenía cuando se la quitaron, y quien la recibe solo suma lo que la haga subir a partir de ahí
+// (p. ej. «No lo cogen» 1 → «Beca conseguida» 3: 1 para el anterior y 2 para el nuevo). Así una
+// empresa nunca vale más que su estado actual, pero nadie pierde lo que ya había conseguido.
 // Además, las quincenas cerradas dentro del periodo suman PUNTOS.quincena si se cumplieron.
 function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_DEFECTO, asistencias = [], patrocinios = [], grupos = [], ajustes = [] }) {
   const ini = new Date(desde + 'T00:00:00')
@@ -1620,21 +1624,59 @@ function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_
   const resumen = {}
   const de = (id) => (resumen[id] ||= { id, nombre: nombreDeUsuario(id), contactadas: 0, cerradas: 0, becas: 0, quincenas: 0, reuniones: 0, patrocinios: 0, grupos: 0, ajustes: 0, puntos: 0, filas: [] })
 
+  // Cambios de estado y de responsable de cada empresa, en orden
+  const idDeNombre = new Map(users.map((u) => [String(u.nombre || '').trim().toLowerCase(), u.id]))
+  const estadosDe = {}, cambiosDe = {}
+  const porFecha = (a, b) => new Date(a.creado) - new Date(b.creado) || (a.id || 0) - (b.id || 0)
+  for (const h of todo) {
+    if (h.accion === 'estado' && h.estado_nuevo) (estadosDe[h.empresa_id] ||= []).push(h)
+    else if (h.accion === 'responsable' && typeof h.detalle === 'string' && h.detalle.includes(' → ')) (cambiosDe[h.empresa_id] ||= []).push(h)
+  }
+  for (const k in estadosDe) estadosDe[k].sort(porFecha)
+  for (const k in cambiosDe) cambiosDe[k].sort(porFecha)
+  // Estado que tenía la empresa en un momento dado y desde cuándo (null si no hay registro)
+  const estadoEn = (c, momento) => {
+    const filas = estadosDe[c.id] || []
+    if (!filas.length) return { estado: c.estado, cuando: null }
+    let ultimo = null
+    for (const h of filas) { if (new Date(h.creado) > momento) break; ultimo = h }
+    return ultimo ? { estado: ultimo.estado_nuevo, cuando: ultimo.creado } : { estado: filas[0].estado_anterior || 'sin_contactar', cuando: null }
+  }
+  const valor = (c, estado, cuando) => {
+    const pts = baremo.estados[estado] ?? 0
+    const nBecas = estado === 'beca' ? becasDe(c, cuando) : 0
+    return { total: nBecas > 1 ? pts * nBecas : pts, nBecas }
+  }
+
   for (const c of companies) {
-    const pts = baremo.estados[c.estado] ?? 0
-    if (!c.responsable || !pts) continue
+    // Tramos: cada persona que la ha llevado, hasta que se la pasaron a otra; el último es el actual
+    const tramos = (cambiosDe[c.id] || []).map((h) => {
+      const nombre = h.detalle.split(' → ')[0].trim().toLowerCase()
+      return { dueno: nombre === 'sin asignar' ? null : (idDeNombre.get(nombre) || null), hasta: h.creado }
+    })
     const l = llegada[c.id]
-    const cuando = l && l.estado_nuevo === c.estado ? l.creado : null
-    const dentro = cuando ? new Date(cuando) >= ini && new Date(cuando) < fin : desde <= INICIO_CURSO()
-    if (!dentro) continue
-    const r = de(c.responsable)
-    const nBecas = c.estado === 'beca' ? becasDe(c, cuando) : 0
-    const total = nBecas > 1 ? pts * nBecas : pts
-    r.puntos += total
-    if (CONTACTADAS.includes(c.estado)) r.contactadas++; else r.cerradas++
-    r.becas += nBecas
-    r.filas.push({ id: `e-${c.id}`, tipo: 'empresa', empresa_nombre: c.nombre, estado: c.estado, creado: cuando, puntos: total,
-      detalle: nBecas > 1 ? `${nBecas} becas` : '' })
+    tramos.push({ dueno: c.responsable || null, hasta: null, actual: { estado: c.estado, cuando: l && l.estado_nuevo === c.estado ? l.creado : null } })
+    let yaContado = 0
+    for (const t of tramos) {
+      const { estado, cuando } = t.actual || estadoEn(c, new Date(t.hasta))
+      const v = valor(c, estado, cuando)
+      const gana = Math.max(0, v.total - yaContado)
+      const anterior = yaContado
+      yaContado += gana
+      if (!t.dueno || !gana) continue
+      const dentro = cuando ? new Date(cuando) >= ini && new Date(cuando) < fin : desde <= INICIO_CURSO()
+      if (!dentro) continue
+      const r = de(t.dueno)
+      r.puntos += gana
+      if (CONTACTADAS.includes(estado)) r.contactadas++; else r.cerradas++
+      r.becas += v.nBecas
+      const notas = [
+        v.nBecas > 1 ? `${v.nBecas} becas` : '',
+        t.hasta ? `la llevó hasta el ${fechaCorta(isoDia(new Date(t.hasta)))}` : '',
+        anterior > 0 ? `${anterior} ya contaba${anterior !== 1 ? 'n' : ''} para quien la llevaba antes` : '',
+      ].filter(Boolean)
+      r.filas.push({ id: `e-${c.id}-${t.hasta || 'actual'}`, tipo: 'empresa', empresa_nombre: c.nombre, estado, creado: cuando, puntos: gana, detalle: notas.join(' · ') })
+    }
   }
 
   // Si el centro ha puesto la quincena a 0, no hay bonus de quincena
