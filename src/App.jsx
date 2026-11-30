@@ -113,8 +113,8 @@ const PUNTOS = {
   patrocinio: 100,    // patrocinio firmado, para quien lo consigue
 }
 // Seguimiento: una nota en una empresa SIN cambiar su estado suma puntos a quien la escribe, pero solo
-// si en ese momento la empresa era suya (si cambia de manos, cada uno se queda los de su tiempo) y como
-// mucho una vez por empresa y quincena (ver QUINCENA), para que no se pueda inflar con notas seguidas.
+// si en ese momento la empresa era suya (si cambia de manos, cada uno se queda los de su tiempo).
+// Sin límite: cada nota cuenta, aunque sea en la misma empresa y el mismo día.
 // Si en el mismo guardado se escribe la nota y se cambia el estado, es un cambio de estado, no un seguimiento.
 // centros: puntos por seguimiento en cada centro (los que no estén, 0).
 // desde: a partir de qué día cuenta ('' = todo el historial).
@@ -1661,31 +1661,25 @@ function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_
     }
   }
 
-  // Seguimientos: nota sin cambio de estado, de quien llevaba la empresa en ese momento, 1 por empresa y quincena
+  // Seguimientos: nota sin cambio de estado, de quien llevaba la empresa en ese momento (cada una cuenta)
   if (baremo.seguimiento > 0) {
     const duenoEn = duenoEnFecha(todo, users)
     const empresa = new Map(companies.map((c) => [c.id, c]))   // las empresas borradas no cuentan
     const conEstado = new Set(todo.filter((h) => h.accion === 'estado').map(claveSeg))
     const desdeSeg = PUNTOS_SEGUIMIENTO.desde ? new Date(PUNTOS_SEGUIMIENTO.desde + 'T00:00:00') : null
-    const iniQ = new Date(QUINCENA.inicio + 'T00:00:00')
     const notas = todo.filter((h) => h.accion === 'nota' && h.usuario_id && empresa.has(h.empresa_id) && !conEstado.has(claveSeg(h)))
       .sort((a, b) => new Date(a.creado) - new Date(b.creado) || (a.id || 0) - (b.id || 0))
-    const yaContada = new Set()
     for (const h of notas) {
       const momento = new Date(h.creado)
       if (desdeSeg && momento < desdeSeg) continue
       const c = empresa.get(h.empresa_id)
       if (duenoEn(c, momento) !== h.usuario_id) continue
-      const q = Math.floor((momento - iniQ) / (QUINCENA.dias * 864e5))
-      const clave = `${h.usuario_id}|${c.id}|${q}`
-      if (yaContada.has(clave)) continue
-      yaContada.add(clave)
       if (momento < ini || momento >= fin) continue
       const r = de(h.usuario_id)
       r.seguimientos++
       r.puntos += baremo.seguimiento
       const texto = typeof h.detalle === 'string' ? h.detalle.replace(/\s+/g, ' ').trim() : ''
-      r.filas.push({ id: `s-${h.id ?? clave}`, tipo: 'seguimiento', empresa_nombre: c.nombre, creado: h.creado, puntos: baremo.seguimiento,
+      r.filas.push({ id: `s-${h.id ?? claveSeg(h)}`, tipo: 'seguimiento', empresa_nombre: c.nombre, creado: h.creado, puntos: baremo.seguimiento,
         detalle: texto.length > 60 ? texto.slice(0, 60) + '…' : texto })
     }
   }
@@ -1901,7 +1895,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                 <th className="font-medium pb-2" title="Empresas cerradas: más adelante, otra comunidad, ya no existe, no quieren o beca">Cerradas</th>
                 <th className="font-medium pb-2">Becas</th>
                 {conQuincena && <th className="font-medium pb-2" title="Quincenas de seguimiento cumplidas">Quinc.</th>}
-                {conSeg && <th className="font-medium pb-2" title="Seguimientos con nota sin cambio de estado (máx. 1 por empresa y quincena)">Seguim.</th>}
+                {conSeg && <th className="font-medium pb-2" title="Seguimientos: notas sin cambio de estado en sus propias empresas">Seguim.</th>}
                 <th className="font-medium pb-2" title="Reuniones a las que ha ido">Reun.</th>
                 <th className="font-medium pb-2" title="Patrocinios firmados que ha conseguido">Patr.</th>
                 <th className="font-medium pb-2" title="Puntos de la rúbrica de Grupos de Trabajo">Grupos</th>
@@ -1979,7 +1973,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
         Si una empresa vuelve a un estado anterior, sus puntos bajan. Las altas no puntúan.
         {baremo.seguimiento > 0
           ? <> Cada seguimiento (nota sin cambiar el estado) suma +{baremo.seguimiento} a quien lo escribe, solo si la empresa era suya
-            en ese momento y como mucho una vez por empresa y quincena{PUNTOS_SEGUIMIENTO.desde ? `, desde el ${fechaCorta(PUNTOS_SEGUIMIENTO.desde)}` : ''}.</>
+            en ese momento{PUNTOS_SEGUIMIENTO.desde ? `, desde el ${fechaCorta(PUNTOS_SEGUIMIENTO.desde)}` : ''}.</>
           : <> Las notas sin cambio de estado no puntúan.</>}
         {baremo.quincena > 0
           ? <> Aparte, quincena de seguimiento cumplida +{baremo.quincena} (cada {QUINCENA.dias} días desde el {fechaCorta(QUINCENA.inicio)}:
@@ -2180,7 +2174,7 @@ function Ranking({ users, me, centroNombre, baremo = PUNTOS_DEFECTO, centro }) {
       <p className="text-xs text-slate-500 px-1">
         Cada empresa que llevas puntúa según su estado actual: {textoBaremo(baremo)}.
         {baremo.quincena > 0 && <> Quincena de seguimiento cumplida: +{baremo.quincena}.</>}
-        {baremo.seguimiento > 0 && <> Cada seguimiento con nota sin cambiar el estado: +{baremo.seguimiento} (máx. uno por empresa y quincena, solo en tus empresas).</>}
+        {baremo.seguimiento > 0 && <> Cada seguimiento con nota sin cambiar el estado: +{baremo.seguimiento} (solo en tus empresas).</>}
         {' '}Cada reunión a la que vas suma sus puntos (normalmente +{baremo.reunion}).
         {' '}Patrocinio firmado: +{baremo.patrocinio}. Grupos de trabajo: hasta {RUBRICA_MAX} por la rúbrica.
       </p>
