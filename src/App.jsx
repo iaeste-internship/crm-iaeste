@@ -112,7 +112,14 @@ const PUNTOS = {
   reunion: 5,         // asistencia a una reunión (cada reunión puede tener otro valor)
   patrocinio: 100,    // patrocinio firmado, para quien lo consigue
 }
-const PUNTOS_DEFECTO = { estados: PUNTOS_ESTADO, quincena: PUNTOS.quincena, reunion: PUNTOS.reunion, patrocinio: PUNTOS.patrocinio }
+// Seguimiento: una nota en una empresa SIN cambiar su estado suma puntos a quien la escribe, pero solo
+// si en ese momento la empresa era suya (si cambia de manos, cada uno se queda los de su tiempo) y como
+// mucho una vez por empresa y quincena (ver QUINCENA), para que no se pueda inflar con notas seguidas.
+// Si en el mismo guardado se escribe la nota y se cambia el estado, es un cambio de estado, no un seguimiento.
+// centros: puntos por seguimiento en cada centro (los que no estén, 0).
+// desde: a partir de qué día cuenta ('' = todo el historial).
+const PUNTOS_SEGUIMIENTO = { centros: { TLMA: 1 }, desde: '' }
+const PUNTOS_DEFECTO = { estados: PUNTOS_ESTADO, quincena: PUNTOS.quincena, reunion: PUNTOS.reunion, patrocinio: PUNTOS.patrocinio, seguimiento: 0 }
 // Estados que cuentan como «contactada» en los resúmenes; el resto con puntos cuentan como «cerrada»
 const CONTACTADAS = ['no_contesta', 'sin_telefono', 'mail_enviado', 'interesados', 'segundo_plazo']
 // Baremo de un centro: el suyo guardado en la tabla centros, completado con el de por defecto
@@ -123,6 +130,7 @@ const baremoDe = (centros = [], id) => {
     quincena: Number.isFinite(p.quincena) ? p.quincena : PUNTOS_DEFECTO.quincena,
     reunion: Number.isFinite(p.reunion) ? p.reunion : PUNTOS_DEFECTO.reunion,
     patrocinio: Number.isFinite(p.patrocinio) ? p.patrocinio : PUNTOS_DEFECTO.patrocinio,
+    seguimiento: Number.isFinite(p.seguimiento) ? p.seguimiento : (PUNTOS_SEGUIMIENTO.centros[id] ?? 0),
     propio: !!centros.find((c) => c.id === id)?.puntos,
   }
 }
@@ -1604,7 +1612,8 @@ function GraficaEmpresas({ users, companies }) {
 // Cada empresa asignada suma PUNTOS_ESTADO de su estado actual, y cuenta en el periodo en el que
 // llegó a ese estado (último cambio de estado del historial). Si no hay registro de cuándo,
 // solo cuenta en periodos que empiezan a inicio de curso o antes.
-// Además, las quincenas cerradas dentro del periodo suman PUNTOS.quincena si se cumplieron.
+// Además, las quincenas cerradas dentro del periodo suman PUNTOS.quincena si se cumplieron, y cada
+// seguimiento (nota sin cambio de estado) suma baremo.seguimiento según PUNTOS_SEGUIMIENTO.
 function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_DEFECTO, asistencias = [], patrocinios = [], grupos = [], ajustes = [] }) {
   const ini = new Date(desde + 'T00:00:00')
   const fin = new Date(diaMas(hasta, 1) + 'T00:00:00')
@@ -1618,7 +1627,7 @@ function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_
   }
 
   const resumen = {}
-  const de = (id) => (resumen[id] ||= { id, nombre: nombreDeUsuario(id), contactadas: 0, cerradas: 0, becas: 0, quincenas: 0, reuniones: 0, patrocinios: 0, grupos: 0, ajustes: 0, puntos: 0, filas: [] })
+  const de = (id) => (resumen[id] ||= { id, nombre: nombreDeUsuario(id), contactadas: 0, cerradas: 0, becas: 0, quincenas: 0, seguimientos: 0, reuniones: 0, patrocinios: 0, grupos: 0, ajustes: 0, puntos: 0, filas: [] })
 
   for (const c of companies) {
     const pts = baremo.estados[c.estado] ?? 0
@@ -1649,6 +1658,35 @@ function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_
         empresa_nombre: `Quincena ${fechaCorta(q.ini)} – ${fechaCorta(ultimo)}`,
         detalle: q.cumple ? `${q.hechas}/${q.total} empresas seguidas` : `${q.hechas}/${q.total} · faltó: ${q.faltan.map((c) => c.nombre).filter(Boolean).join(', ')}`,
       })
+    }
+  }
+
+  // Seguimientos: nota sin cambio de estado, de quien llevaba la empresa en ese momento, 1 por empresa y quincena
+  if (baremo.seguimiento > 0) {
+    const duenoEn = duenoEnFecha(todo, users)
+    const empresa = new Map(companies.map((c) => [c.id, c]))   // las empresas borradas no cuentan
+    const conEstado = new Set(todo.filter((h) => h.accion === 'estado').map(claveSeg))
+    const desdeSeg = PUNTOS_SEGUIMIENTO.desde ? new Date(PUNTOS_SEGUIMIENTO.desde + 'T00:00:00') : null
+    const iniQ = new Date(QUINCENA.inicio + 'T00:00:00')
+    const notas = todo.filter((h) => h.accion === 'nota' && h.usuario_id && empresa.has(h.empresa_id) && !conEstado.has(claveSeg(h)))
+      .sort((a, b) => new Date(a.creado) - new Date(b.creado) || (a.id || 0) - (b.id || 0))
+    const yaContada = new Set()
+    for (const h of notas) {
+      const momento = new Date(h.creado)
+      if (desdeSeg && momento < desdeSeg) continue
+      const c = empresa.get(h.empresa_id)
+      if (duenoEn(c, momento) !== h.usuario_id) continue
+      const q = Math.floor((momento - iniQ) / (QUINCENA.dias * 864e5))
+      const clave = `${h.usuario_id}|${c.id}|${q}`
+      if (yaContada.has(clave)) continue
+      yaContada.add(clave)
+      if (momento < ini || momento >= fin) continue
+      const r = de(h.usuario_id)
+      r.seguimientos++
+      r.puntos += baremo.seguimiento
+      const texto = typeof h.detalle === 'string' ? h.detalle.replace(/\s+/g, ' ').trim() : ''
+      r.filas.push({ id: `s-${h.id ?? clave}`, tipo: 'seguimiento', empresa_nombre: c.nombre, creado: h.creado, puntos: baremo.seguimiento,
+        detalle: texto.length > 60 ? texto.slice(0, 60) + '…' : texto })
     }
   }
 
@@ -1776,11 +1814,14 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
   const { lista } = calcularPuntos({ todo: todo || [], companies, users, desde, hasta, baremo, asistencias, patrocinios, grupos, ajustes: ajustes || [] })
   // Si el centro tiene la quincena a 0, la función está desactivada: ni columna ni exportación
   const conQuincena = baremo.quincena > 0
-  const sinQ = (fila) => conQuincena ? fila : fila.filter((_, i) => i !== 4)
+  const conSeg = baremo.seguimiento > 0
+  // Columnas opcionales: 4 = quincenas, 5 = seguimientos
+  const sinQ = (fila) => fila.filter((_, i) => (i !== 4 || conQuincena) && (i !== 5 || conSeg))
+  const nCols = 9 + (conQuincena ? 1 : 0) + (conSeg ? 1 : 0)
 
   const exportar = () => {
-    const cab = sinQ(['Persona', 'Empresas contactadas', 'Empresas cerradas', 'Becas', 'Quincenas cumplidas', 'Reuniones', 'Patrocinios', 'Puntos grupos de trabajo', 'Ajustes a mano', 'Puntos'])
-    const csv = [cab, ...lista.map((d) => sinQ([d.nombre, d.contactadas, d.cerradas, d.becas, d.quincenas, d.reuniones, d.patrocinios, d.grupos, d.ajustes, d.puntos]))]
+    const cab = sinQ(['Persona', 'Empresas contactadas', 'Empresas cerradas', 'Becas', 'Quincenas cumplidas', 'Seguimientos', 'Reuniones', 'Patrocinios', 'Puntos grupos de trabajo', 'Ajustes a mano', 'Puntos'])
+    const csv = [cab, ...lista.map((d) => sinQ([d.nombre, d.contactadas, d.cerradas, d.becas, d.quincenas, d.seguimientos, d.reuniones, d.patrocinios, d.grupos, d.ajustes, d.puntos]))]
       .map((f) => f.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';'))
       .join('\n')
     const url = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }))
@@ -1860,6 +1901,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                 <th className="font-medium pb-2" title="Empresas cerradas: más adelante, otra comunidad, ya no existe, no quieren o beca">Cerradas</th>
                 <th className="font-medium pb-2">Becas</th>
                 {conQuincena && <th className="font-medium pb-2" title="Quincenas de seguimiento cumplidas">Quinc.</th>}
+                {conSeg && <th className="font-medium pb-2" title="Seguimientos con nota sin cambio de estado (máx. 1 por empresa y quincena)">Seguim.</th>}
                 <th className="font-medium pb-2" title="Reuniones a las que ha ido">Reun.</th>
                 <th className="font-medium pb-2" title="Patrocinios firmados que ha conseguido">Patr.</th>
                 <th className="font-medium pb-2" title="Puntos de la rúbrica de Grupos de Trabajo">Grupos</th>
@@ -1882,6 +1924,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                     <td className="text-slate-500">{d.cerradas}</td>
                     <td className={d.becas ? 'text-emerald-700 font-semibold' : 'text-slate-300'}>{d.becas}</td>
                     {conQuincena && <td className={d.quincenas ? 'text-indigo-700 font-semibold' : 'text-slate-300'}>{d.quincenas}</td>}
+                    {conSeg && <td className={d.seguimientos ? 'text-sky-700 font-semibold' : 'text-slate-300'}>{d.seguimientos}</td>}
                     <td className={d.reuniones ? 'text-teal-700 font-semibold' : 'text-slate-300'}>{d.reuniones}</td>
                     <td className={d.patrocinios ? 'text-amber-700 font-semibold' : 'text-slate-300'}>{d.patrocinios}</td>
                     <td className={d.grupos ? 'text-violet-700 font-semibold' : 'text-slate-300'}>{d.grupos}</td>
@@ -1890,7 +1933,7 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                   </tr>
                   {abierto === d.id && (
                     <tr>
-                      <td colSpan={conQuincena ? 10 : 9} className="bg-slate-50 px-3 py-3">
+                      <td colSpan={nCols} className="bg-slate-50 px-3 py-3">
                         {d.filas.length === 0 ? (
                           <p className="text-xs text-slate-400">Sin puntos en este periodo.</p>
                         ) : (
@@ -1907,6 +1950,8 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
                                     ? <span className="shrink-0 px-1.5 py-0.5 rounded border font-medium bg-violet-50 text-violet-700 border-violet-200">Grupo</span>
                                   : h.tipo === 'ajuste'
                                     ? <span className="shrink-0 px-1.5 py-0.5 rounded border font-medium bg-rose-50 text-rose-700 border-rose-200">A mano</span>
+                                  : h.tipo === 'seguimiento'
+                                    ? <span className="shrink-0 px-1.5 py-0.5 rounded border font-medium bg-sky-50 text-sky-700 border-sky-200">Seguimiento</span>
                                     : <span className={`shrink-0 px-1.5 py-0.5 rounded border font-medium ${accionDe('quincena').color}`}>Quincena</span>}
                                 <span className="flex-1 min-w-0 text-slate-600 truncate">
                                   <strong className="text-slate-800">{h.empresa_nombre}</strong>{h.detalle ? ` · ${h.detalle}` : ''}
@@ -1931,7 +1976,11 @@ function Actividad({ users, companies, baremo = PUNTOS_DEFECTO, centro }) {
 
       <p className="text-xs text-slate-400 mt-4 leading-relaxed">
         Baremo de este centro (por empresa, según su estado actual y para quien la tiene asignada): {textoBaremo(baremo)}.
-        Si una empresa vuelve a un estado anterior, sus puntos bajan. Las notas y las altas no puntúan.
+        Si una empresa vuelve a un estado anterior, sus puntos bajan. Las altas no puntúan.
+        {baremo.seguimiento > 0
+          ? <> Cada seguimiento (nota sin cambiar el estado) suma +{baremo.seguimiento} a quien lo escribe, solo si la empresa era suya
+            en ese momento y como mucho una vez por empresa y quincena{PUNTOS_SEGUIMIENTO.desde ? `, desde el ${fechaCorta(PUNTOS_SEGUIMIENTO.desde)}` : ''}.</>
+          : <> Las notas sin cambio de estado no puntúan.</>}
         {baremo.quincena > 0
           ? <> Aparte, quincena de seguimiento cumplida +{baremo.quincena} (cada {QUINCENA.dias} días desde el {fechaCorta(QUINCENA.inicio)}:
             haber escrito una nota o cambiado el estado de todas tus empresas en seguimiento; se suma al cerrar la quincena).</>
@@ -2131,6 +2180,7 @@ function Ranking({ users, me, centroNombre, baremo = PUNTOS_DEFECTO, centro }) {
       <p className="text-xs text-slate-500 px-1">
         Cada empresa que llevas puntúa según su estado actual: {textoBaremo(baremo)}.
         {baremo.quincena > 0 && <> Quincena de seguimiento cumplida: +{baremo.quincena}.</>}
+        {baremo.seguimiento > 0 && <> Cada seguimiento con nota sin cambiar el estado: +{baremo.seguimiento} (máx. uno por empresa y quincena, solo en tus empresas).</>}
         {' '}Cada reunión a la que vas suma sus puntos (normalmente +{baremo.reunion}).
         {' '}Patrocinio firmado: +{baremo.patrocinio}. Grupos de trabajo: hasta {RUBRICA_MAX} por la rúbrica.
       </p>
