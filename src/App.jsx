@@ -949,14 +949,30 @@ function AccionesContacto({ emp, yo, plantilla = PLANTILLA_DEFECTO, onEmail }) {
 // la comprobación de verdad la hace la función editar_seguimiento de Supabase
 // (migracion_editar_seguimiento.sql). Si a un cambio de estado le faltó la nota, se le puede añadir.
 // Corregir el texto no cambia la fecha del seguimiento ni da ni quita puntos.
+// Un seguimiento que es solo nota (sin cambio de estado), p. ej. guardado dos veces sin querer, se puede
+// quitar con la papelera: se borra del historial (queda copia en historial_borrado) y deja de puntuar.
+// La comprueba la función borrar_seguimiento de Supabase (migracion_borrar_seguimiento.sql).
 function TextoSeguimiento({ h, puede, onGuardado, className = '' }) {
   const [editando, setEditando] = useState(false)
   const [txt, setTxt] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const editada = h.nota?.editado
+  // Solo las notas sueltas: las que van con un cambio de estado se corrigen, no se quitan
+  const sePuedeQuitar = puede && h.accion === 'nota' && h.id > 0
 
   const abrir = () => { setTxt(h.texto || ''); setErr(''); setEditando(true) }
+  const quitar = async () => {
+    if (!confirm('¿Quitar este seguimiento?\n\nÚsalo si se guardó dos veces o por error. Desaparece del historial y deja de contar para los puntos.')) return
+    setBusy(true); setErr('')
+    const { error } = await supabase.rpc('borrar_seguimiento', { p_id: h.id })
+    setBusy(false)
+    if (error) {
+      setErr(/function|schema cache/i.test(error.message) ? 'Falta ejecutar migracion_borrar_seguimiento.sql en Supabase.' : error.message)
+      return
+    }
+    onGuardado?.()
+  }
   const guardar = async () => {
     const t = txt.trim()
     if (!t) { setErr('La nota no puede quedar vacía.'); return }
@@ -1001,11 +1017,18 @@ function TextoSeguimiento({ h, puede, onGuardado, className = '' }) {
             Corregida{h.nota.editado_por ? ` por ${h.nota.editado_por}` : ''} · {fecha(h.nota.editado)}
           </p>
         )}
+        {err && <p className="text-xs text-rose-600 mt-0.5">{err}</p>}
       </div>
       {puede && (
         <button onClick={abrir} title={h.texto ? 'Corregir la nota' : 'Añadir la nota que faltó'}
           className="shrink-0 p-1 -mt-0.5 rounded text-slate-400 hover:text-blue-700 hover:bg-blue-50">
           <Pencil className="w-3.5 h-3.5" />
+        </button>
+      )}
+      {sePuedeQuitar && (
+        <button onClick={quitar} disabled={busy} title="Quitar este seguimiento (p. ej. si se guardó dos veces)"
+          className="shrink-0 p-1 -mt-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-40">
+          <Trash2 className="w-3.5 h-3.5" />
         </button>
       )}
     </div>
