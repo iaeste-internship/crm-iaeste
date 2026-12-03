@@ -1632,9 +1632,14 @@ function GraficaEmpresas({ users, companies }) {
 }
 
 // Puntos por persona en [desde, hasta]. Lo usan el panel de admin (Actividad) y el Ranking.
-// Cada empresa asignada suma PUNTOS_ESTADO de su estado actual, y cuenta en el periodo en el que
-// llegó a ese estado (último cambio de estado del historial). Si no hay registro de cuándo,
-// solo cuenta en periodos que empiezan a inicio de curso o antes.
+// Cada empresa suma PUNTOS_ESTADO del estado en el que la dejó cada persona que la ha llevado, si ese
+// estado lo consiguió mientras la llevaba ella:
+//  · quien la tiene ahora suma el estado actual (si no ha cambiado de manos, es lo de siempre);
+//  · si se la quitan, se queda los puntos del estado en que la dejó, y quien la recibe solo suma si la
+//    cambia de estado (entonces se lleva el valor completo del estado nuevo);
+//  · un cambio de estado guardado a la vez que el cambio de responsable cuenta para quien la recibe.
+// Cuenta en el periodo en el que se llegó a ese estado. Si no hay registro de cuándo, solo en periodos
+// que empiezan a inicio de curso o antes.
 // Además, las quincenas cerradas dentro del periodo suman PUNTOS.quincena si se cumplieron, y cada
 // seguimiento (nota sin cambio de estado) suma baremo.seguimiento según PUNTOS_SEGUIMIENTO.
 function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_DEFECTO, asistencias = [], patrocinios = [], grupos = [], ajustes = [] }) {
@@ -1652,21 +1657,66 @@ function calcularPuntos({ todo, companies, users, desde, hasta, baremo = PUNTOS_
   const resumen = {}
   const de = (id) => (resumen[id] ||= { id, nombre: nombreDeUsuario(id), contactadas: 0, cerradas: 0, becas: 0, quincenas: 0, seguimientos: 0, reuniones: 0, patrocinios: 0, grupos: 0, ajustes: 0, puntos: 0, filas: [] })
 
-  for (const c of companies) {
-    const pts = baremo.estados[c.estado] ?? 0
-    if (!c.responsable || !pts) continue
-    const l = llegada[c.id]
-    const cuando = l && l.estado_nuevo === c.estado ? l.creado : null
+  // Cambios de estado y de responsable de cada empresa, en orden
+  const idDeNombre = new Map(users.map((u) => [String(u.nombre || '').trim().toLowerCase(), u.id]))
+  const estadosDe = {}, cambiosDe = {}
+  const porFecha = (a, b) => new Date(a.creado) - new Date(b.creado) || (a.id || 0) - (b.id || 0)
+  for (const h of todo) {
+    if (h.accion === 'estado' && h.estado_nuevo) (estadosDe[h.empresa_id] ||= []).push(h)
+    else if (h.accion === 'responsable' && typeof h.detalle === 'string' && h.detalle.includes(' → ')) (cambiosDe[h.empresa_id] ||= []).push(h)
+  }
+  for (const k in estadosDe) estadosDe[k].sort(porFecha)
+  for (const k in cambiosDe) cambiosDe[k].sort(porFecha)
+
+  const sumarEmpresa = (c, dueno, estado, cuando, nota) => {
+    const pts = baremo.estados[estado] ?? 0
+    if (!dueno || !pts) return
     const dentro = cuando ? new Date(cuando) >= ini && new Date(cuando) < fin : desde <= INICIO_CURSO()
-    if (!dentro) continue
-    const r = de(c.responsable)
-    const nBecas = c.estado === 'beca' ? becasDe(c, cuando) : 0
+    if (!dentro) return
+    const r = de(dueno)
+    const nBecas = estado === 'beca' ? becasDe(c, cuando) : 0
     const total = nBecas > 1 ? pts * nBecas : pts
     r.puntos += total
-    if (CONTACTADAS.includes(c.estado)) r.contactadas++; else r.cerradas++
+    if (CONTACTADAS.includes(estado)) r.contactadas++; else r.cerradas++
     r.becas += nBecas
-    r.filas.push({ id: `e-${c.id}`, tipo: 'empresa', empresa_nombre: c.nombre, estado: c.estado, creado: cuando, puntos: total,
-      detalle: nBecas > 1 ? `${nBecas} becas` : '' })
+    r.filas.push({ id: `e-${c.id}-${dueno}`, tipo: 'empresa', empresa_nombre: c.nombre, estado, creado: cuando, puntos: total,
+      detalle: [nBecas > 1 ? `${nBecas} becas` : '', nota].filter(Boolean).join(' · ') })
+  }
+
+  for (const c of companies) {
+    const cambios = cambiosDe[c.id] || []
+    const estados = estadosDe[c.id] || []
+    if (!cambios.length || !estados.length) {
+      // Nunca ha cambiado de manos (o no hay registro de estados): el estado actual, para quien la lleva
+      const l = llegada[c.id]
+      sumarEmpresa(c, c.responsable, c.estado, l && l.estado_nuevo === c.estado ? l.creado : null, '')
+      continue
+    }
+    // Tramos: [desde, hasta) de cada persona que la ha llevado; el último es quien la tiene ahora
+    let inicio = null
+    const tramos = cambios.map((h) => {
+      const nombre = h.detalle.split(' → ')[0].trim().toLowerCase()
+      const t = { dueno: nombre === 'sin asignar' ? null : (idDeNombre.get(nombre) || null), desde: inicio, hasta: new Date(h.creado) }
+      inicio = t.hasta
+      return t
+    })
+    tramos.push({ dueno: c.responsable || null, desde: inicio, hasta: null })
+    const porDueno = new Map()   // si alguien la ha llevado dos veces, cuenta solo su última vez
+    for (const t of tramos) {
+      // Último cambio de estado hecho mientras la llevaba esa persona
+      let ultimo = null
+      for (const h of estados) {
+        const m = new Date(h.creado)
+        if (t.desde && m < t.desde) continue
+        if (t.hasta && m >= t.hasta) break
+        ultimo = h
+      }
+      if (!ultimo) continue
+      const estado = t.hasta ? ultimo.estado_nuevo : c.estado
+      if (!t.hasta && ultimo.estado_nuevo !== c.estado) continue
+      if (t.dueno) porDueno.set(t.dueno, [estado, ultimo.creado, t.hasta ? `la llevó hasta el ${fechaCorta(isoDia(t.hasta))}` : ''])
+    }
+    for (const [dueno, [estado, cuando, nota]] of porDueno) sumarEmpresa(c, dueno, estado, cuando, nota)
   }
 
   // Si el centro ha puesto la quincena a 0, no hay bonus de quincena
