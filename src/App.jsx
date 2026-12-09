@@ -1523,16 +1523,39 @@ function EmpresaModal({ empresa, users, asignables = users, centros = [], isAdmi
   )
 }
 
-// ---------- Gráfica: nº de empresas por persona ----------
-function GraficaEmpresas({ users, companies }) {
-  const datos = users
-    .map((u) => ({ id: u.id, nombre: u.nombre, n: companies.filter((c) => c.responsable === u.id).length }))
-    .concat([{ id: 'na', nombre: 'Sin asignar', n: companies.filter((c) => !c.responsable).length }])
-    .filter((d) => d.n > 0 || d.id !== 'na')
-    .sort((a, b) => b.n - a.n)
+// ---------- Empresas por persona: total y en qué punto están ----------
+// Apartados de esta tabla (aquí «Para más adelante» va aparte, no dentro de cerradas)
+const REPARTO_EMPRESAS = [
+  { id: 'sin', label: 'Sin contactar', estados: ['sin_contactar'], barra: 'bg-slate-300', hex: '#cbd5e1', texto: 'text-slate-600' },
+  { id: 'activo', label: 'Seguimiento activo', estados: ['no_contesta', 'sin_telefono', 'mail_enviado', 'segundo_plazo', 'interesados'], barra: 'bg-blue-600', hex: '#2563eb', texto: 'text-blue-700' },
+  { id: 'adelante', label: 'Para más adelante', estados: ['mas_adelante'], barra: 'bg-amber-400', hex: '#fbbf24', texto: 'text-amber-700' },
+  { id: 'cerradas', label: 'Cerradas / ya no existen', estados: ['beca', 'rechazada', 'no_existe', 'otra_provincia'], barra: 'bg-slate-500', hex: '#64748b', texto: 'text-slate-700',
+    ayuda: 'Beca conseguida, No quieren, Otra comunidad y Ya no existe' },
+]
+const apartadoDe = (estado) => REPARTO_EMPRESAS.find((a) => a.estados.includes(estado))?.id || 'activo'
 
-  const max = Math.max(1, ...datos.map((d) => d.n))
+function GraficaEmpresas({ users, companies }) {
+  const cuenta = (lista) => {
+    const n = { total: lista.length }
+    for (const a of REPARTO_EMPRESAS) n[a.id] = 0
+    for (const c of lista) n[apartadoDe(c.estado)]++
+    return n
+  }
+  const [orden, setOrden] = useState({ col: 'total', asc: false })
+  const datos = users
+    .map((u) => ({ id: u.id, nombre: u.nombre, ...cuenta(companies.filter((c) => c.responsable === u.id)) }))
+    .concat([{ id: 'na', nombre: 'Sin asignar', ...cuenta(companies.filter((c) => !c.responsable)) }])
+    .filter((d) => d.total > 0 || d.id !== 'na')
+    .sort((a, b) => {
+      if (a.id === 'na') return -1   // «Sin asignar» siempre arriba
+      if (b.id === 'na') return 1
+      const v = orden.col === 'nombre' ? a.nombre.localeCompare(b.nombre, 'es') : (a[orden.col] - b[orden.col]) || (b.total - a.total)
+      return (orden.asc ? v : -v) || a.nombre.localeCompare(b.nombre, 'es')
+    })
+  const totales = cuenta(companies)
+  const max = Math.max(1, ...datos.map((d) => d.total))
   const hoy = new Date().toLocaleDateString('es-ES', { day: '2-digit', month: 'long', year: 'numeric' })
+  const ordenarPor = (col) => setOrden((o) => ({ col, asc: o.col === col ? !o.asc : col === 'nombre' }))
 
   const descargar = (blob, nombre) => {
     const url = URL.createObjectURL(blob)
@@ -1544,21 +1567,22 @@ function GraficaEmpresas({ users, companies }) {
   }
 
   const exportarCSV = () => {
-    const filas = [['Persona', 'Empresas'], ...datos.map((d) => [d.nombre, d.n])]
+    const filas = [['Persona', 'Total', ...REPARTO_EMPRESAS.map((a) => a.label)],
+      ...datos.map((d) => [d.nombre, d.total, ...REPARTO_EMPRESAS.map((a) => d[a.id])]),
+      ['Total', totales.total, ...REPARTO_EMPRESAS.map((a) => totales[a.id])]]
     const csv = filas.map((f) => f.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\n')
-    descargar(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' }), 'empresas-por-persona.csv')
+    descargar(new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' }), 'empresas-por-persona.csv')
   }
 
   const exportarPNG = () => {
     const E = 2 // escala para que se vea nítido
-    const F = 34, TOP = 96, PAD = 28, ANCHO = 900
+    const F = 34, TOP = 124, PAD = 28, ANCHO = 1100
     const alto = TOP + datos.length * F + 46
     const cv = document.createElement('canvas')
     cv.width = ANCHO * E
     cv.height = alto * E
     const g = cv.getContext('2d')
     g.scale(E, E)
-
     g.fillStyle = '#ffffff'
     g.fillRect(0, 0, ANCHO, alto)
 
@@ -1568,10 +1592,23 @@ function GraficaEmpresas({ users, companies }) {
     g.fillStyle = '#64748b'
     g.font = '13px system-ui, sans-serif'
     g.fillText(`CRM IAESTE · ${companies.length} empresas · ${hoy}`, PAD, 66)
+    // Leyenda
+    let xl = PAD
+    g.font = '12px system-ui, sans-serif'
+    for (const a of REPARTO_EMPRESAS) {
+      g.fillStyle = a.hex; g.fillRect(xl, 82, 12, 12)
+      g.fillStyle = '#334155'; g.fillText(a.label, xl + 17, 92)
+      xl += g.measureText(a.label).width + 40
+    }
 
-    const xNom = PAD, anchoNom = 190
+    const xNom = PAD, anchoNom = 170
     const xBar = xNom + anchoNom + 12
-    const anchoBar = ANCHO - xBar - PAD - 50
+    const colW = 62, nCols = 1 + REPARTO_EMPRESAS.length
+    const anchoBar = ANCHO - xBar - PAD - nCols * colW - 16
+    const xCol = (i) => ANCHO - PAD - (nCols - 1 - i) * colW
+    g.font = 'bold 11px system-ui, sans-serif'; g.fillStyle = '#64748b'; g.textAlign = 'right'
+    ;['Total', 'Sin cont.', 'Activo', 'Adelante', 'Cerradas'].forEach((t, i) => g.fillText(t, xCol(i), TOP - 8))
+    g.textAlign = 'left'
 
     datos.forEach((d, i) => {
       const y = TOP + i * F
@@ -1584,22 +1621,33 @@ function GraficaEmpresas({ users, companies }) {
 
       g.fillStyle = '#f1f5f9'
       g.fillRect(xBar, y + 2, anchoBar, 20)
-      g.fillStyle = d.id === 'na' ? '#cbd5e1' : '#2563eb'
-      g.fillRect(xBar, y + 2, Math.max(2, (d.n / max) * anchoBar), 20)
-
-      g.fillStyle = '#0f172a'
-      g.font = 'bold 14px system-ui, sans-serif'
+      let x = xBar
+      for (const a of REPARTO_EMPRESAS) {
+        const w = (d[a.id] / max) * anchoBar
+        g.fillStyle = a.hex; g.fillRect(x, y + 2, w, 20); x += w
+      }
       g.textAlign = 'right'
-      g.fillText(String(d.n), ANCHO - PAD, y + 17)
+      ;[d.total, ...REPARTO_EMPRESAS.map((a) => d[a.id])].forEach((v, k) => {
+        g.fillStyle = k === 0 ? '#0f172a' : (v ? '#334155' : '#cbd5e1')
+        g.font = (k === 0 ? 'bold ' : '') + '14px system-ui, sans-serif'
+        g.fillText(String(v), xCol(k), y + 17)
+      })
       g.textAlign = 'left'
     })
-
     cv.toBlob((b) => descargar(b, 'empresas-por-persona.png'), 'image/png')
   }
 
+  const Cab = ({ col, children, title }) => (
+    <th className="font-medium pb-2 px-2 text-right whitespace-nowrap" title={title}>
+      <button onClick={() => ordenarPor(col)} className={`hover:text-slate-900 ${orden.col === col ? 'text-slate-900' : ''}`}>
+        {children}{orden.col === col ? (orden.asc ? ' ↑' : ' ↓') : ''}
+      </button>
+    </th>
+  )
+
   return (
     <div className="bg-white rounded-2xl border border-slate-200/80 shadow-[0_1px_2px_rgba(13,43,69,0.04),0_4px_16px_rgba(13,43,69,0.06)] p-6">
-      <div className="flex items-baseline justify-between mb-5 gap-3 flex-wrap">
+      <div className="flex items-baseline justify-between mb-3 gap-3 flex-wrap">
         <h3 className="font-bold text-slate-900">Empresas por persona</h3>
         <div className="flex items-center gap-2">
           <span className="text-sm text-slate-500 mr-1">{companies.length} en total</span>
@@ -1611,22 +1659,58 @@ function GraficaEmpresas({ users, companies }) {
           </button>
         </div>
       </div>
-      <div className="space-y-3">
-        {datos.map((d) => (
-          <div key={d.id} className="flex items-center gap-3">
-            <span className={`w-32 shrink-0 text-sm truncate ${d.id === 'na' ? 'text-slate-400 italic' : 'text-slate-700'}`}>
-              {d.nombre}
-            </span>
-            <div className="flex-1 h-6 bg-slate-100 rounded-md overflow-hidden">
-              <div
-                className={`h-full rounded-md ${d.id === 'na' ? 'bg-slate-300' : 'bg-blue-600'}`}
-                style={{ width: `${(d.n / max) * 100}%` }}
-              />
-            </div>
-            <span className="w-10 shrink-0 text-sm font-semibold text-slate-900 text-right tabular-nums">{d.n}</span>
-          </div>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 mb-4 text-xs text-slate-600">
+        {REPARTO_EMPRESAS.map((a) => (
+          <span key={a.id} className="inline-flex items-center gap-1.5" title={a.ayuda || ''}>
+            <span className={`w-3 h-3 rounded-sm ${a.barra}`} />{a.label}
+          </span>
         ))}
       </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-left text-xs text-slate-500 border-b border-slate-200">
+              <th className="font-medium pb-2 pr-2">
+                <button onClick={() => ordenarPor('nombre')} className={`hover:text-slate-900 ${orden.col === 'nombre' ? 'text-slate-900' : ''}`}>
+                  Persona{orden.col === 'nombre' ? (orden.asc ? ' ↑' : ' ↓') : ''}
+                </button>
+              </th>
+              <th className="pb-2 w-full min-w-[8rem]" />
+              <Cab col="total">Total</Cab>
+              {REPARTO_EMPRESAS.map((a) => <Cab key={a.id} col={a.id} title={a.ayuda || a.label}>{a.label}</Cab>)}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {datos.map((d) => (
+              <tr key={d.id}>
+                <td className={`py-2 pr-3 whitespace-nowrap ${d.id === 'na' ? 'text-slate-400 italic' : 'text-slate-700'}`}>{d.nombre}</td>
+                <td className="py-2 pr-3">
+                  <div className="h-5 bg-slate-100 rounded-md overflow-hidden flex" style={{ width: `${(d.total / max) * 100}%`, minWidth: d.total ? 4 : 0 }}>
+                    {REPARTO_EMPRESAS.map((a) => d[a.id] > 0 && (
+                      <div key={a.id} className={a.barra} style={{ width: `${(d[a.id] / d.total) * 100}%` }} title={`${a.label}: ${d[a.id]}`} />
+                    ))}
+                  </div>
+                </td>
+                <td className="py-2 px-2 text-right font-bold text-slate-900 tabular-nums">{d.total}</td>
+                {REPARTO_EMPRESAS.map((a) => (
+                  <td key={a.id} className={`py-2 px-2 text-right tabular-nums ${d[a.id] ? `${a.texto} font-semibold` : 'text-slate-300'}`}>{d[a.id]}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t-2 border-slate-200 text-slate-900 font-bold">
+              <td className="pt-2 pr-3">Total</td>
+              <td />
+              <td className="pt-2 px-2 text-right tabular-nums">{totales.total}</td>
+              {REPARTO_EMPRESAS.map((a) => <td key={a.id} className="pt-2 px-2 text-right tabular-nums">{totales[a.id]}</td>)}
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <p className="mt-3 text-xs text-slate-500">
+        Pulsa en una columna para ordenar. «Cerradas / ya no existen» incluye Beca conseguida, No quieren, Otra comunidad y Ya no existe.
+      </p>
     </div>
   )
 }
